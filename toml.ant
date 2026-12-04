@@ -1,0 +1,1313 @@
+//! Toml reads and writes TOML 1.0.0 documents.
+//!
+//! [decode] reads a document into a type the program names, and [encode] writes a value of such a
+//! type. [parse] reads any document into a [Table], and [stringify] writes one.
+//!
+//! A TOML value maps to an Ant value one to one: a string to a string, an integer to an int, a
+//! float to a float64, a boolean to a bool, an array to an array, and a table to a map. An offset
+//! date-time is a Time.ZonedDateTime in a zone of that fixed offset. A local date-time, a local
+//! date and a local time are a Time.PlainDateTime, a Time.PlainDate and a Time.PlainTime.
+
+// Value is a TOML value. An offset date-time is a Time.ZonedDateTime whose zone is its offset,
+// such as -08:00.
+export type Value = string | int | float64 | bool | Time.ZonedDateTime | Time.PlainDateTime | Time.PlainDate | Time.PlainTime | Array[Value] | Map[string, Value]
+
+// Table is a TOML table, and a whole document. Its keys keep the order of the text.
+export type Table = Map[string, Value]
+
+// parse reads text as a TOML document.
+//
+// The result is Err when text is not TOML 1.0.0. That includes a key defined twice, a table
+// defined twice, an integer beyond the range of an int, and a date that does not exist, such as
+// 2026-02-30. The message gives the line and the column. A fraction of a second past nine digits
+// is dropped. A byte order mark at the start is skipped.
+//
+//     parse("port = 8080")   // Ok{ value: Map{ "port": 8080 } }
+export func parse(text: string): Result[Table, Error] {
+  let root = Tab{ entries: Map{}, origin: Explicit{} }
+  let p = Parser{ cs: text.chars(), pos: 0, current: root, root }
+  if p.peek() == "\u{FEFF}" {
+    p.pos += 1
+  }
+  while !p.done() {
+    p.skipSpace()
+    let c = p.peek()
+    if c == "[" {
+      try p.header()
+    } else if c != "#" && c != "\n" && c != "\r" && c != "" {
+      try p.keyval(p.current)
+    }
+    try p.endLine()
+  }
+  Result.ok(toTable(root))
+}
+
+// decode reads TOML text into a value of the type t names, so decode(text, type(Config)) reads a
+// Config. The result is Ok of the value, or Err when text is not TOML or does not fit the type.
+//
+// A record is read from a table: each key fills the field it names. A field the table leaves out
+// takes its default. Without a default, a field whose type allows null is null, since TOML has no
+// null, and any other field must be there. A key that names no field is skipped, or is an Err when
+// rejectUnknown is true.
+//
+// Nothing is converted to make the text fit: "80" is not an int. The one exception is an integer
+// read into a float type, which fits when the float holds it exactly. An integer type takes an
+// integer in its range. A map takes a table, and its key type is string or a named type over
+// string. A Time.Instant or a Time.ZonedDateTime takes an offset date-time, and the plain time
+// types take the local ones.
+//
+// A union is read by the kind of the TOML value: int | string reads an integer as the int and a
+// string as the string.
+//
+// When the text does not fit, the Err names the key path of the value, what the type wants and
+// what the text has, as in "servers[0].port: want int, got \"80\"".
+//
+// decode panics when it meets a type with no TOML form: null alone, Bytes, Html, void, a function
+// type, an anonymous record type, a map keyed by anything but a string, an opaque type other than
+// the time types above, and a union in which two members read one kind of TOML value, such as two
+// records.
+//
+//     type Server = { host: string, port: int = 8080 }
+//     decode("host = \"a\"", type(Server))   // Ok{ value: Server{ host: "a", port: 8080 } }
+export func decode[T](text: string, t: Reflect.Type[T], rejectUnknown: bool = false): Result[T, Error] {
+  let table = try parse(text)
+  let d = try fromValue(table, Reflect.erase(t), "", rejectUnknown)
+  Result.ok(Reflect.to(d, t))
+}
+
+// encode returns the TOML text of value as t describes it, which [decode] at t reads back. A
+// record or a map is a table and its null fields are left out, an array or a set is an array, a
+// named primitive is its base value, and a Time.Instant is an offset date-time in UTC. The text is
+// what [stringify] writes. The type comes first so that it fixes T before value is checked
+// against it.
+//
+// It panics when value is not a record or a map, on a null in an array, on a value with no TOML
+// form as for decode, on a uint64 above the range of an int, and on a date before the year 0 or
+// after 9999.
+//
+//     type Server = { host: string, port: int = 8080 }
+//     encode(type(Server), Server{ host: "a" })   // "host = \"a\"\nport = 8080\n"
+export func encode[T](t: Reflect.Type[T], value: T): string {
+  let v = toValue(Reflect.valueOf(t, value))
+  if v is Map {
+    return stringify(v)
+  }
+  panic("toml: encode needs a record or a map, got ${t}")
+}
+
+// stringify returns the TOML text of table. Its keys keep their order, except that the values that
+// are not tables come first, as a table's own keys must come before its sub-tables. A table is a
+// [section] and an array of tables an [[array]] of sections; an empty array is []. A key is written
+// bare when it can be, and a string in double quotes. Every line ends with a newline.
+//
+// It panics on a date before the year 0 or after 9999, which TOML cannot hold.
+//
+//     stringify(Map{ "a": Map{ "b": 1 } })   // "[a]\nb = 1\n"
+export func stringify(table: Table): string {
+  let out: Array[string] = []
+  writeTable(out, table, [])
+  String.concat(out)
+}
+
+// The parser keeps its own tree while it reads, since TOML's rules about which table may be
+// extended depend on how each table was made.
+
+// Explicit is a table made by its own [header], or the root.
+type Explicit = {}
+
+// Implicit is a table made as the parent of a [header], which a later [header] may still define.
+type Implicit = {}
+
+// Dotted is a table made by a dotted key, which only more dotted keys may extend.
+type Dotted = {}
+
+type Origin = Explicit | Implicit | Dotted
+
+type Tab = { entries: Map[string, Node], origin: Origin }
+
+// Aot is an array of tables, made by [[headers]].
+type Aot = { items: Array[Tab] }
+
+// Leaf is a value written after =, an inline table and an array included, which nothing extends.
+type Leaf = { value: Value }
+
+type Node = Tab | Aot | Leaf
+
+// maxDepth is how deep arrays and inline tables may nest.
+let maxDepth = 128
+
+type Parser = { cs: Array[string], pos: int, root: Tab, current: Tab, depth: int = 0 }
+
+// enter counts one more level of nesting, and fails past maxDepth.
+func Parser.enter(p: Parser): Result[void, Error] {
+  p.depth += 1
+  if p.depth > maxDepth {
+    return Result.err(p.error("arrays and inline tables nest deeper than ${maxDepth}"))
+  }
+  p.pos += 1
+  Result.ok(void)
+}
+
+func Parser.peek(p: Parser, ahead: int = 0): string {
+  p.cs.get(p.pos + ahead) ?? ""
+}
+
+func Parser.done(p: Parser): bool {
+  p.pos >= p.cs.length()
+}
+
+// error returns an Error with message and the line and column of position at.
+func Parser.error(p: Parser, message: string, at: int = -1): Error {
+  let end = if at < 0 { p.pos } else { at }
+  var line = 1
+  var column = 1
+  var i = 0
+  while i < end && i < p.cs.length() {
+    if p.cs[i] == "\n" {
+      line += 1
+      column = 1
+    } else {
+      column += 1
+    }
+    i += 1
+  }
+  Error{ message: "${message} at line ${line}, column ${column}" }
+}
+
+// found describes the character at the position, for an error.
+func Parser.found(p: Parser): string {
+  let c = p.peek()
+  if c == "" {
+    "end of input"
+  } else if c == "\n" || c == "\r" {
+    "end of line"
+  } else {
+    Json.stringify(c)
+  }
+}
+
+func Parser.skipSpace(p: Parser): void {
+  while p.peek() == " " || p.peek() == "\t" {
+    p.pos += 1
+  }
+}
+
+// comment skips a comment from its #, up to the end of the line.
+func Parser.comment(p: Parser): Result[void, Error] {
+  p.pos += 1
+  while !p.done() && p.peek() != "\n" && p.peek() != "\r" {
+    if isControl(p.peek()) {
+      return Result.err(p.error("control character ${p.found()} in a comment"))
+    }
+    p.pos += 1
+  }
+  Result.ok(void)
+}
+
+// newline skips one newline, LF or CRLF, and reports whether there was one.
+func Parser.newline(p: Parser): Result[bool, Error] {
+  let c = p.peek()
+  if c == "\n" {
+    p.pos += 1
+    return Result.ok(true)
+  }
+  if c == "\r" {
+    if p.peek(1) != "\n" {
+      return Result.err(p.error("carriage return not followed by a newline"))
+    }
+    p.pos += 2
+    return Result.ok(true)
+  }
+  Result.ok(false)
+}
+
+// endLine skips spaces and a comment and then needs the end of the line or of the text.
+func Parser.endLine(p: Parser): Result[void, Error] {
+  p.skipSpace()
+  if p.peek() == "#" {
+    try p.comment()
+  }
+  if p.done() || try p.newline() {
+    return Result.ok(void)
+  }
+  Result.err(p.error("expected the end of the line, found ${p.found()}"))
+}
+
+// skipBlank skips spaces, newlines and comments, as between the values of an array.
+func Parser.skipBlank(p: Parser): Result[void, Error] {
+  while true {
+    p.skipSpace()
+    if p.peek() == "#" {
+      try p.comment()
+    }
+    if !try p.newline() {
+      break
+    }
+  }
+  Result.ok(void)
+}
+
+// header reads a [table] or [[array]] header and makes its table the current one.
+func Parser.header(p: Parser): Result[void, Error] {
+  let start = p.pos
+  p.pos += 1
+  let array = p.peek() == "["
+  if array {
+    p.pos += 1
+  }
+  p.skipSpace()
+  let keys = try p.key()
+  p.skipSpace()
+  if p.peek() != "]" || (array && p.peek(1) != "]") {
+    let want = if array { "]]" } else { "]" }
+    return Result.err(p.error("expected ${want} after the table name, found ${p.found()}"))
+  }
+  p.pos += if array { 2 } else { 1 }
+  let name = formatPath(keys)
+  var t = p.root
+  for k in keys.slice(0, keys.length() - 1) {
+    let n = t.entries[k]
+    if n == null {
+      let child = Tab{ entries: Map{}, origin: Implicit{} }
+      t.entries[k] = child
+      t = child
+    } else if n is Tab {
+      t = n
+    } else if n is Aot {
+      t = n.items[n.items.length() - 1]
+    } else {
+      return Result.err(p.error("cannot define table ${name}: ${k} is not a table", start))
+    }
+  }
+  let last = keys[keys.length() - 1]
+  let n = t.entries[last]
+  let child = Tab{ entries: Map{}, origin: Explicit{} }
+  if array {
+    if n == null {
+      t.entries[last] = Aot{ items: [child] }
+    } else if n is Aot {
+      n.items.push(child)
+    } else {
+      return Result.err(p.error("cannot define array of tables ${name}: the key is already defined", start))
+    }
+    p.current = child
+  } else if n == null {
+    t.entries[last] = child
+    p.current = child
+  } else if n is Tab && n.origin is Implicit {
+    n.origin = Explicit{}
+    p.current = n
+  } else {
+    return Result.err(p.error("table ${name} is defined twice", start))
+  }
+  Result.ok(void)
+}
+
+// keyval reads key = value into table.
+func Parser.keyval(p: Parser, table: Tab): Result[void, Error] {
+  let start = p.pos
+  let keys = try p.key()
+  p.skipSpace()
+  if p.peek() != "=" {
+    return Result.err(p.error("expected = after the key, found ${p.found()}"))
+  }
+  p.pos += 1
+  p.skipSpace()
+  let value = try p.value()
+  var t = table
+  for k in keys.slice(0, keys.length() - 1) {
+    let n = t.entries[k]
+    if n == null {
+      let child = Tab{ entries: Map{}, origin: Dotted{} }
+      t.entries[k] = child
+      t = child
+    } else if n is Tab && n.origin is Dotted {
+      t = n
+    } else {
+      return Result.err(p.error("cannot define key ${formatPath(keys)}: ${k} is already defined", start))
+    }
+  }
+  let last = keys[keys.length() - 1]
+  if t.entries.has(last) {
+    return Result.err(p.error("key ${formatPath(keys)} is defined twice", start))
+  }
+  t.entries[last] = Leaf{ value }
+  Result.ok(void)
+}
+
+// key reads a key, dotted or not, as its parts.
+func Parser.key(p: Parser): Result[Array[string], Error] {
+  let keys: Array[string] = []
+  while true {
+    keys.push(try p.simpleKey())
+    p.skipSpace()
+    if p.peek() != "." {
+      break
+    }
+    p.pos += 1
+    p.skipSpace()
+  }
+  Result.ok(keys)
+}
+
+func Parser.simpleKey(p: Parser): Result[string, Error] {
+  let c = p.peek()
+  if c == "\"" {
+    if p.peek(1) == "\"" && p.peek(2) == "\"" {
+      return Result.err(p.error("a key cannot be a multi-line string"))
+    }
+    return p.basic(false)
+  }
+  if c == "'" {
+    if p.peek(1) == "'" && p.peek(2) == "'" {
+      return Result.err(p.error("a key cannot be a multi-line string"))
+    }
+    return p.literal(false)
+  }
+  let start = p.pos
+  while isBare(p.peek()) {
+    p.pos += 1
+  }
+  if p.pos == start {
+    return Result.err(p.error("expected a key, found ${p.found()}"))
+  }
+  Result.ok(String.concat(p.cs.slice(start, p.pos)))
+}
+
+func Parser.value(p: Parser): Result[Value, Error] {
+  let c = p.peek()
+  if c == "\"" {
+    let multiline = p.peek(1) == "\"" && p.peek(2) == "\""
+    return Result.ok(try p.basic(multiline))
+  }
+  if c == "'" {
+    let multiline = p.peek(1) == "'" && p.peek(2) == "'"
+    return Result.ok(try p.literal(multiline))
+  }
+  if c == "[" {
+    return p.array()
+  }
+  if c == "{" {
+    return p.inline()
+  }
+  p.scalar()
+}
+
+// basic reads a basic string, "..." or """...""".
+func Parser.basic(p: Parser, multiline: bool): Result[string, Error] {
+  let start = p.pos
+  p.pos += if multiline { 3 } else { 1 }
+  if multiline {
+    try p.newline()
+  }
+  let out: Array[string] = []
+  while true {
+    let c = p.peek()
+    if c == "" {
+      return Result.err(p.error("unterminated string", start))
+    }
+    if c == "\"" {
+      if !multiline {
+        p.pos += 1
+        break
+      }
+      if try p.closes("\"", out) {
+        break
+      }
+    } else if c == "\\" {
+      if multiline && try p.lineEnd() {
+        continue
+      }
+      out.push(try p.escape())
+    } else if multiline && (c == "\n" || c == "\r") {
+      try p.newline()
+      out.push(if c == "\r" { "\r\n" } else { "\n" })
+    } else if c == "\n" || c == "\r" {
+      return Result.err(p.error("unterminated string", start))
+    } else if isControl(c) {
+      return Result.err(p.error("control character ${p.found()} in a string must be escaped"))
+    } else {
+      out.push(c)
+      p.pos += 1
+    }
+  }
+  Result.ok(String.concat(out))
+}
+
+// literal reads a literal string, '...' or '''...'''.
+func Parser.literal(p: Parser, multiline: bool): Result[string, Error] {
+  let start = p.pos
+  p.pos += if multiline { 3 } else { 1 }
+  if multiline {
+    try p.newline()
+  }
+  let out: Array[string] = []
+  while true {
+    let c = p.peek()
+    if c == "" {
+      return Result.err(p.error("unterminated string", start))
+    }
+    if c == "'" {
+      if !multiline {
+        p.pos += 1
+        break
+      }
+      if try p.closes("'", out) {
+        break
+      }
+    } else if multiline && (c == "\n" || c == "\r") {
+      try p.newline()
+      out.push(if c == "\r" { "\r\n" } else { "\n" })
+    } else if c == "\n" || c == "\r" {
+      return Result.err(p.error("unterminated string", start))
+    } else if isControl(c) {
+      return Result.err(p.error("control character ${p.found()} in a string"))
+    } else {
+      out.push(c)
+      p.pos += 1
+    }
+  }
+  Result.ok(String.concat(out))
+}
+
+// closes reads a run of quote characters in a multi-line string. A run of three to five closes the
+// string, and the quotes before the last three belong to it. A shorter run belongs to the string.
+func Parser.closes(p: Parser, quote: string, out: Array[string]): Result[bool, Error] {
+  var n = 0
+  while p.peek(n) == quote {
+    n += 1
+  }
+  if n > 5 {
+    return Result.err(p.error("too many quotes at the end of a multi-line string"))
+  }
+  let kept = if n >= 3 { n - 3 } else { n }
+  for _ in Array.range(0, kept) {
+    out.push(quote)
+  }
+  p.pos += n
+  Result.ok(n >= 3)
+}
+
+// lineEnd skips a line-ending backslash in a multi-line basic string, with the white space and
+// newlines after it, and reports whether there was one.
+func Parser.lineEnd(p: Parser): Result[bool, Error] {
+  var i = 1
+  while p.peek(i) == " " || p.peek(i) == "\t" {
+    i += 1
+  }
+  let c = p.peek(i)
+  if c != "\n" && !(c == "\r" && p.peek(i + 1) == "\n") {
+    return Result.ok(false)
+  }
+  p.pos += i
+  while true {
+    p.skipSpace()
+    if !try p.newline() {
+      break
+    }
+  }
+  Result.ok(true)
+}
+
+func Parser.escape(p: Parser): Result[string, Error] {
+  let start = p.pos
+  let c = p.peek(1)
+  p.pos += 2
+  if c == "b" {
+    return Result.ok("\u{8}")
+  }
+  if c == "t" {
+    return Result.ok("\t")
+  }
+  if c == "n" {
+    return Result.ok("\n")
+  }
+  if c == "f" {
+    return Result.ok("\u{C}")
+  }
+  if c == "r" {
+    return Result.ok("\r")
+  }
+  if c == "\"" {
+    return Result.ok("\"")
+  }
+  if c == "\\" {
+    return Result.ok("\\")
+  }
+  if c == "u" || c == "U" {
+    let n = if c == "u" { 4 } else { 8 }
+    let digits = p.cs.slice(p.pos, Math.min(p.pos + n, p.cs.length()))
+    if digits.length() < n || !digits.every(isHex) {
+      return Result.err(p.error("\\${c} needs ${n} hexadecimal digits", start))
+    }
+    p.pos += n
+    let point = String.toInt(String.concat(digits), 16) ?? 0
+    let s = String.fromCodePoint(point)
+    if s == null {
+      return Result.err(p.error("\\${c}${String.concat(digits)} is not a Unicode scalar value", start))
+    }
+    return Result.ok(s)
+  }
+  p.pos = start
+  Result.err(p.error("invalid escape \\${c}"))
+}
+
+func Parser.array(p: Parser): Result[Value, Error] {
+  try p.enter()
+  let items: Array[Value] = []
+  while true {
+    try p.skipBlank()
+    if p.peek() == "]" {
+      p.pos += 1
+      break
+    }
+    items.push(try p.value())
+    try p.skipBlank()
+    let c = p.peek()
+    if c == "]" {
+      p.pos += 1
+      break
+    }
+    if c != "," {
+      return Result.err(p.error("expected , or ] in an array, found ${p.found()}"))
+    }
+    p.pos += 1
+  }
+  p.depth -= 1
+  Result.ok(items)
+}
+
+func Parser.inline(p: Parser): Result[Value, Error] {
+  try p.enter()
+  let t = Tab{ entries: Map{}, origin: Dotted{} }
+  p.skipSpace()
+  if p.peek() == "}" {
+    p.pos += 1
+    p.depth -= 1
+    return Result.ok(toTable(t))
+  }
+  while true {
+    p.skipSpace()
+    try p.keyval(t)
+    p.skipSpace()
+    let c = p.peek()
+    if c == "}" {
+      p.pos += 1
+      break
+    }
+    if c != "," {
+      return Result.err(p.error("expected , or } in an inline table, found ${p.found()}"))
+    }
+    p.pos += 1
+  }
+  p.depth -= 1
+  Result.ok(toTable(t))
+}
+
+// scalar reads a value that is not a string, an array or an inline table: a boolean, a number or
+// a date and time.
+func Parser.scalar(p: Parser): Result[Value, Error] {
+  let start = p.pos
+  while isWord(p.peek()) {
+    p.pos += 1
+  }
+  var word = String.concat(p.cs.slice(start, p.pos))
+  // A date and a time may be apart by a space.
+  if Regex.test(/^\d{4}-\d{2}-\d{2}$/, word) && p.peek() == " " && isDigit(p.peek(1)) {
+    let mark = p.pos
+    p.pos += 1
+    while isWord(p.peek()) {
+      p.pos += 1
+    }
+    let time = String.concat(p.cs.slice(mark + 1, p.pos))
+    if Regex.test(/^\d{2}:/, time) {
+      word = "${word}T${time}"
+    } else {
+      p.pos = mark
+    }
+  }
+  if word == "" {
+    return Result.err(p.error("expected a value, found ${p.found()}"))
+  }
+  let v = scalarValue(word)
+  if v is string {
+    return Result.err(p.error(v, start))
+  }
+  Result.ok(v.value)
+}
+
+type Scalar = { value: Value }
+
+// scalarValue reads word as a scalar, or returns why it is not one.
+func scalarValue(word: string): Scalar | string {
+  if word == "true" {
+    return Scalar{ value: true }
+  }
+  if word == "false" {
+    return Scalar{ value: false }
+  }
+  if word == "inf" || word == "+inf" {
+    return Scalar{ value: Math.Infinity }
+  }
+  if word == "-inf" {
+    return Scalar{ value: -Math.Infinity }
+  }
+  if word == "nan" || word == "+nan" || word == "-nan" {
+    return Scalar{ value: Math.NaN }
+  }
+  let m = Regex.find(/^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2}):(\d{2})(\.\d+)?([Zz]|[+-]\d{2}:\d{2})?)?$/, word)
+  if m != null {
+    return dateTime(word, m.groups)
+  }
+  let t = Regex.find(/^(\d{2}):(\d{2}):(\d{2})(\.\d+)?$/, word)
+  if t != null {
+    let time = plainTime(t.groups[1] ?? "", t.groups[2] ?? "", t.groups[3] ?? "", t.groups[4])
+    if time is string {
+      return "${time}: ${word}"
+    }
+    return Scalar{ value: time }
+  }
+  let base = if word.startsWith("0x") { 16 } else if word.startsWith("0o") { 8 } else if word.startsWith("0b") { 2 } else { 10 }
+  if base != 10 {
+    let digits = word.slice(2, word.length())
+    let ok = if base == 16 {
+      Regex.test(/^[0-9A-Fa-f](_?[0-9A-Fa-f])*$/, digits)
+    } else if base == 8 {
+      Regex.test(/^[0-7](_?[0-7])*$/, digits)
+    } else {
+      Regex.test(/^[01](_?[01])*$/, digits)
+    }
+    if !ok {
+      return "invalid integer ${word}"
+    }
+    let n = String.toInt(digits.replace("_", ""), base)
+    if n == null {
+      return "integer ${word} is out of range"
+    }
+    return Scalar{ value: n }
+  }
+  if Regex.test(/^[+-]?(0|[1-9](_?\d)*)$/, word) {
+    let n = String.toInt(word.replace("_", "").trimPrefix("+"))
+    if n == null {
+      return "integer ${word} is out of range"
+    }
+    return Scalar{ value: n }
+  }
+  if Regex.test(/^[+-]?(0|[1-9](_?\d)*)(\.\d(_?\d)*)?([eE][+-]?\d(_?\d)*)?$/, word) {
+    let x = String.toFloat(word.replace("_", ""))
+    if x == null {
+      return "float ${word} is out of range"
+    }
+    return Scalar{ value: x }
+  }
+  "invalid value ${word}"
+}
+
+// dateTime makes a date, a date-time or an offset date-time from the groups of its pattern.
+func dateTime(word: string, g: Array[string | null]): Scalar | string {
+  let date = Time.parsePlainDate("${g[1] ?? ""}-${g[2] ?? ""}-${g[3] ?? ""}")
+  if date is Err {
+    return "no such date: ${word}"
+  }
+  if g[4] == null {
+    return Scalar{ value: date.value }
+  }
+  let time = plainTime(g[4] ?? "", g[5] ?? "", g[6] ?? "", g[7])
+  if time is string {
+    return "${time}: ${word}"
+  }
+  let local = Time.plainDateTime(date.value, time)
+  let offset = g[8]
+  if offset == null {
+    return Scalar{ value: local }
+  }
+  let id = if offset == "Z" || offset == "z" { "+00:00" } else { offset }
+  if (id.slice(1, 3).toInt() ?? 99) > 23 || (id.slice(4, 6).toInt() ?? 99) > 59 {
+    return "offset out of range: ${word}"
+  }
+  let zone = Time.zone(id)
+  if zone is Err {
+    return "offset out of range: ${word}"
+  }
+  Scalar{ value: Time.toZoned(local, zone.value) }
+}
+
+func plainTime(hour: string, minute: string, second: string, fraction: string | null): Time.PlainTime | string {
+  let h = hour.toInt() ?? 99
+  let m = minute.toInt() ?? 99
+  let s = second.toInt() ?? 99
+  if h > 23 || m > 59 || s > 59 {
+    return "time out of range"
+  }
+  var nanos = 0
+  if fraction != null {
+    let digits = fraction.slice(1, Math.min(fraction.length(), 10)).padEnd(9, "0")
+    nanos = digits.toInt() ?? 0
+  }
+  Time.plainTime(
+    hour: h,
+    minute: m,
+    second: s,
+    millisecond: nanos / 1_000_000,
+    microsecond: nanos / 1000 % 1000,
+    nanosecond: nanos % 1000,
+  )
+}
+
+func toTable(t: Tab): Table {
+  let out: Table = Map{}
+  for { key, value } in t.entries {
+    out[key] = nodeValue(value)
+  }
+  out
+}
+
+func nodeValue(n: Node): Value {
+  if n is Tab {
+    return toTable(n)
+  }
+  if n is Aot {
+    let items: Array[Value] = []
+    for item in n.items {
+      items.push(toTable(item))
+    }
+    return items
+  }
+  n.value
+}
+
+func isDigit(c: string): bool {
+  c >= "0" && c <= "9" && c.length() == 1
+}
+
+func isHex(c: string): bool {
+  isDigit(c) || (c >= "a" && c <= "f") || (c >= "A" && c <= "F")
+}
+
+func isBare(c: string): bool {
+  c.length() == 1 && (isDigit(c) || (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c == "_" || c == "-")
+}
+
+// isWord reports whether c may be part of a boolean, a number or a date.
+func isWord(c: string): bool {
+  isBare(c) || c == "+" || c == "." || c == ":"
+}
+
+// isControl reports whether c is a control character that TOML allows only escaped: all but tab
+// below U+0020, and U+007F.
+func isControl(c: string): bool {
+  let n = String.codePoint(c)
+  (n < 0x20 && n != 0x09) || n == 0x7F
+}
+
+// Decoding
+
+// fail returns an Err about the value at path.
+func fail(path: string, message: string): Result[Reflect.Value, Error] {
+  if path == "" {
+    return Result.fail(message)
+  }
+  Result.fail("${path}: ${message}")
+}
+
+func keyPath(path: string, key: string): string {
+  if path == "" { formatKey(key) } else { "${path}.${formatKey(key)}" }
+}
+
+// describe names a value for an error: a scalar as it is written, an array or a table by its kind.
+func describe(v: Value): string {
+  if v is string {
+    return Json.stringify(v)
+  }
+  if v is Array {
+    return "an array"
+  }
+  if v is Map {
+    return "a table"
+  }
+  if v is Time.ZonedDateTime {
+    return formatValue(v)
+  }
+  String.from(v)
+}
+
+func want(path: string, t: Reflect.ErasedType, v: Value): Result[Reflect.Value, Error] {
+  fail(path, "want ${t}, got ${describe(v)}")
+}
+
+func noForm(t: Reflect.ErasedType): never {
+  panic("toml: ${t} has no TOML form")
+}
+
+func fromValue(v: Value, t: Reflect.ErasedType, path: string, strict: bool): Result[Reflect.Value, Error] {
+  let s = Reflect.shape(t)
+  if s is Reflect.Union {
+    return fromUnion(v, t, s, path, strict)
+  }
+  if s is Reflect.Bool {
+    if v is bool {
+      return Result.ok(box(t, v))
+    }
+    return want(path, t, v)
+  }
+  if s is Reflect.String {
+    if v is string {
+      return Result.ok(box(t, v))
+    }
+    return want(path, t, v)
+  }
+  if s is Reflect.Int {
+    if v is int {
+      let d = Reflect.makeScalar(t, v)
+      if d == null {
+        return fail(path, "${v} is out of range for ${t}")
+      }
+      return Result.ok(d)
+    }
+    return want(path, t, v)
+  }
+  if s is Reflect.Float {
+    var x = 0.0
+    if v is float64 {
+      x = v
+    } else if v is int {
+      if Math.toInt(float64(v)) != v {
+        return fail(path, "${v} does not fit ${t} exactly")
+      }
+      x = float64(v)
+    } else {
+      return want(path, t, v)
+    }
+    let d = Reflect.makeScalar(t, x)
+    if d == null {
+      return fail(path, "${x} is out of range for ${t}")
+    }
+    return Result.ok(d)
+  }
+  if s is Reflect.Array || s is Reflect.Set {
+    if !(v is Array) {
+      return want(path, t, v)
+    }
+    let element = if s is Reflect.Array { s.element } else { s.member }
+    let items: Array[Reflect.Value] = []
+    for { index, value } in v.entries() {
+      items.push(try fromValue(value, element, "${path}[${index}]", strict))
+    }
+    if s is Reflect.Array {
+      return Result.ok(Reflect.makeArray(t, items))
+    }
+    return Result.ok(Reflect.makeSet(t, items))
+  }
+  if s is Reflect.Map {
+    if !(v is Map) {
+      return want(path, t, v)
+    }
+    let entries: Array[Entry[Reflect.Value, Reflect.Value]] = []
+    for { key, value } in v {
+      let k = mapKey(s.key, key)
+      entries.push(Entry{ key: k, value: try fromValue(value, s.value, keyPath(path, key), strict) })
+    }
+    return Result.ok(Reflect.makeMap(t, entries))
+  }
+  if s is Reflect.Record {
+    if s.decl == null {
+      noForm(t)
+    }
+    if !(v is Map) {
+      return want(path, t, v)
+    }
+    let fields: Map[string, Reflect.Value] = Map{}
+    for f in s.fields {
+      let value = v[f.name]
+      if value != null {
+        fields[f.name] = try fromValue(value, f.type, keyPath(path, f.name), strict)
+      } else if !f.hasDefault {
+        if !Reflect.assignable(Reflect.erase(type(null)), f.type) {
+          return fail(path, "missing key ${formatKey(f.name)}")
+        }
+        fields[f.name] = Reflect.valueOf(type(null), null)
+      }
+    }
+    if strict {
+      for key in v.keys() {
+        if !s.fields.some({ x.name == key }) {
+          return fail(keyPath(path, key), "unknown key for ${t}")
+        }
+      }
+    }
+    return Result.ok(Reflect.makeRecord(t, fields))
+  }
+  if s is Reflect.Tagged {
+    let payload = try fromValue(v, s.base, path, strict)
+    return Result.ok(Reflect.makeTagged(t, payload))
+  }
+  if s is Reflect.Opaque {
+    return fromTime(v, t, path)
+  }
+  noForm(t)
+}
+
+// box boxes a scalar at a slot that is known to take it.
+func box(t: Reflect.ErasedType, v: Reflect.Scalar): Reflect.Value {
+  Reflect.makeScalar(t, v) ?? noForm(t)
+}
+
+func mapKey(t: Reflect.ErasedType, key: string): Reflect.Value {
+  let s = Reflect.shape(t)
+  if s is Reflect.String {
+    return box(t, key)
+  }
+  if s is Reflect.Tagged && Reflect.shape(s.base) is Reflect.String {
+    return Reflect.makeTagged(t, box(s.base, key))
+  }
+  panic("toml: a map keyed by ${t} has no TOML form")
+}
+
+func fromTime(v: Value, t: Reflect.ErasedType, path: string): Result[Reflect.Value, Error] {
+  if t == Reflect.erase(type(Time.ZonedDateTime)) {
+    if v is Time.ZonedDateTime {
+      return Result.ok(Reflect.valueOf(type(Time.ZonedDateTime), v))
+    }
+    return want(path, t, v)
+  }
+  if t == Reflect.erase(type(Time.Instant)) {
+    if v is Time.ZonedDateTime {
+      return Result.ok(Reflect.valueOf(type(Time.Instant), Time.toInstant(v)))
+    }
+    return want(path, t, v)
+  }
+  if t == Reflect.erase(type(Time.PlainDateTime)) {
+    if v is Time.PlainDateTime {
+      return Result.ok(Reflect.valueOf(type(Time.PlainDateTime), v))
+    }
+    return want(path, t, v)
+  }
+  if t == Reflect.erase(type(Time.PlainDate)) {
+    if v is Time.PlainDate {
+      return Result.ok(Reflect.valueOf(type(Time.PlainDate), v))
+    }
+    return want(path, t, v)
+  }
+  if t == Reflect.erase(type(Time.PlainTime)) {
+    if v is Time.PlainTime {
+      return Result.ok(Reflect.valueOf(type(Time.PlainTime), v))
+    }
+    return want(path, t, v)
+  }
+  noForm(t)
+}
+
+// kind names the kind of a TOML value, as a union member is chosen by it.
+func kind(v: Value): string {
+  if v is string {
+    "string"
+  } else if v is int {
+    "integer"
+  } else if v is float64 {
+    "float"
+  } else if v is bool {
+    "boolean"
+  } else if v is Time.ZonedDateTime {
+    "offset date-time"
+  } else if v is Time.PlainDateTime {
+    "local date-time"
+  } else if v is Time.PlainDate {
+    "local date"
+  } else if v is Time.PlainTime {
+    "local time"
+  } else if v is Array {
+    "array"
+  } else {
+    "table"
+  }
+}
+
+// kindOf names the kind of TOML value that a member of a union reads, or returns "" for null.
+func kindOf(t: Reflect.ErasedType): string {
+  let s = Reflect.shape(t)
+  if s is Reflect.Null {
+    return ""
+  }
+  if s is Reflect.String {
+    return "string"
+  }
+  if s is Reflect.Int {
+    return "integer"
+  }
+  if s is Reflect.Float {
+    return "float"
+  }
+  if s is Reflect.Bool {
+    return "boolean"
+  }
+  if s is Reflect.Array || s is Reflect.Set {
+    return "array"
+  }
+  if s is Reflect.Map || s is Reflect.Record {
+    return "table"
+  }
+  if s is Reflect.Tagged {
+    return kindOf(s.base)
+  }
+  if t == Reflect.erase(type(Time.ZonedDateTime)) || t == Reflect.erase(type(Time.Instant)) {
+    return "offset date-time"
+  }
+  if t == Reflect.erase(type(Time.PlainDateTime)) {
+    return "local date-time"
+  }
+  if t == Reflect.erase(type(Time.PlainDate)) {
+    return "local date"
+  }
+  if t == Reflect.erase(type(Time.PlainTime)) {
+    return "local time"
+  }
+  noForm(t)
+}
+
+func fromUnion(v: Value, t: Reflect.ErasedType, s: Reflect.Union, path: string, strict: bool): Result[Reflect.Value, Error] {
+  let byKind: Map[string, Reflect.ErasedType] = Map{}
+  for m in s.members {
+    let k = kindOf(m)
+    if k == "" {
+      continue
+    }
+    if byKind.has(k) {
+      panic("toml: ${t} has no TOML form: two of its members read a TOML ${k}")
+    }
+    byKind[k] = m
+  }
+  var member = byKind[kind(v)]
+  if member == null && v is int {
+    member = byKind["float"]
+  }
+  if member == null {
+    return want(path, t, v)
+  }
+  fromValue(v, member, path, strict)
+}
+
+// Encoding
+
+// toValue returns the TOML value of d, or null for a null.
+func toValue(d: Reflect.Value): Value | null {
+  let t = Reflect.type(d)
+  let s = Reflect.shape(t)
+  if s is Reflect.Null {
+    return null
+  }
+  if s is Reflect.Bool || s is Reflect.String {
+    let x = Reflect.scalar(d)
+    if x is bool || x is string {
+      return x
+    }
+  }
+  if s is Reflect.Int {
+    let n = Reflect.makeScalar(Reflect.erase(type(int)), Reflect.scalar(d))
+    if n == null {
+      panic("toml: ${Reflect.scalar(d)} is out of range for a TOML integer")
+    }
+    let r = Reflect.to(n, type(int))
+    return r
+  }
+  if s is Reflect.Float {
+    let x = Reflect.makeScalar(Reflect.erase(type(float64)), Reflect.scalar(d)) ?? noForm(t)
+    let r = Reflect.to(x, type(float64))
+    return r
+  }
+  if s is Reflect.Array || s is Reflect.Set {
+    let items: Array[Value] = []
+    for item in Reflect.items(d) {
+      let v = toValue(item)
+      if v == null {
+        panic("toml: an array cannot hold null, which TOML does not have")
+      }
+      items.push(v)
+    }
+    return items
+  }
+  if s is Reflect.Map {
+    let out: Table = Map{}
+    for { key, value } in Reflect.entries(d) {
+      let v = toValue(value)
+      if v != null {
+        out[keyString(key)] = v
+      }
+    }
+    return out
+  }
+  if s is Reflect.Record {
+    if s.decl == null {
+      noForm(t)
+    }
+    let out: Table = Map{}
+    for f in s.fields {
+      let v = toValue(Reflect.field(d, f.name))
+      if v != null {
+        out[f.name] = v
+      }
+    }
+    return out
+  }
+  if s is Reflect.Tagged {
+    return toValue(Reflect.payload(d))
+  }
+  if t == Reflect.erase(type(Time.ZonedDateTime)) {
+    let r = Reflect.to(d, type(Time.ZonedDateTime))
+    return r
+  }
+  if t == Reflect.erase(type(Time.Instant)) {
+    return Time.inZone(Reflect.to(d, type(Time.Instant)), Time.utc)
+  }
+  if t == Reflect.erase(type(Time.PlainDateTime)) {
+    let r = Reflect.to(d, type(Time.PlainDateTime))
+    return r
+  }
+  if t == Reflect.erase(type(Time.PlainDate)) {
+    let r = Reflect.to(d, type(Time.PlainDate))
+    return r
+  }
+  if t == Reflect.erase(type(Time.PlainTime)) {
+    let r = Reflect.to(d, type(Time.PlainTime))
+    return r
+  }
+  noForm(t)
+}
+
+func keyString(key: Reflect.Value): string {
+  var k = key
+  if Reflect.shape(Reflect.type(k)) is Reflect.Tagged {
+    k = Reflect.payload(k)
+  }
+  let x = Reflect.scalar(k)
+  if x is string {
+    return x
+  }
+  panic("toml: a map keyed by ${Reflect.type(key)} has no TOML form")
+}
+
+// Writing
+
+func writeTable(out: Array[string], t: Table, path: Array[string]): void {
+  for { key, value } in t {
+    if !isSection(value) {
+      out.push("${formatKey(key)} = ${formatValue(value)}\n")
+    }
+  }
+  for { key, value } in t {
+    let sub = path.concat([key])
+    if value is Map {
+      if value.isEmpty() || value.values().some({ !isSection(x) }) {
+        if !out.isEmpty() {
+          out.push("\n")
+        }
+        out.push("[${formatPath(sub)}]\n")
+      }
+      writeTable(out, value, sub)
+    } else if value is Array && isSection(value) {
+      for item in value {
+        if item is Map {
+          if !out.isEmpty() {
+            out.push("\n")
+          }
+          out.push("[[${formatPath(sub)}]]\n")
+          writeTable(out, item, sub)
+        }
+      }
+    }
+  }
+}
+
+// isSection reports whether v is written as a [section] or [[sections]]: a table, or an array
+// that holds tables only.
+func isSection(v: Value): bool {
+  if v is Map {
+    return true
+  }
+  if v is Array {
+    return !v.isEmpty() && v.every({ x is Map })
+  }
+  false
+}
+
+func formatPath(keys: Array[string]): string {
+  keys.map(formatKey) | String.join(".")
+}
+
+func formatKey(key: string): string {
+  if !key.isEmpty() && key.chars().every(isBare) {
+    return key
+  }
+  quote(key)
+}
+
+func quote(s: string): string {
+  let out = ["\""]
+  for c in s {
+    if c == "\"" {
+      out.push("\\\"")
+    } else if c == "\\" {
+      out.push("\\\\")
+    } else if c == "\n" {
+      out.push("\\n")
+    } else if c == "\t" {
+      out.push("\\t")
+    } else if c == "\r" {
+      out.push("\\r")
+    } else if c == "\u{8}" {
+      out.push("\\b")
+    } else if c == "\u{C}" {
+      out.push("\\f")
+    } else if isControl(c) {
+      out.push("\\u${String.fromInt(String.codePoint(c), 16).toUpper().padStart(4, "0")}")
+    } else {
+      out.push(c)
+    }
+  }
+  out.push("\"")
+  String.concat(out)
+}
+
+func formatValue(v: Value): string {
+  if v is string {
+    return quote(v)
+  }
+  if v is float64 {
+    if Math.isNaN(v) {
+      return "nan"
+    }
+    if !Math.isFinite(v) {
+      return if v > 0.0 { "inf" } else { "-inf" }
+    }
+    return String.from(v)
+  }
+  if v is Array {
+    return "[${v.map(formatValue) | String.join(", ")}]"
+  }
+  if v is Map {
+    if v.isEmpty() {
+      return "{}"
+    }
+    let pairs = v.entries().map({ "${formatKey(x.key)} = ${formatValue(x.value)}" })
+    return "{ ${pairs | String.join(", ")} }"
+  }
+  if v is Time.ZonedDateTime {
+    var text = String.from(v)
+    text = text.slice(0, text.indexOf("[") ?? text.length())
+    if text.endsWith("+00:00") {
+      text = "${text.trimSuffix("+00:00")}Z"
+    }
+    return checkYear(text)
+  }
+  if v is Time.PlainDateTime || v is Time.PlainDate {
+    return checkYear(String.from(v))
+  }
+  String.from(v)
+}
+
+// checkYear returns a date as it is, and panics on one with a year TOML cannot hold.
+func checkYear(text: string): string {
+  if text.startsWith("+") || text.startsWith("-") {
+    panic("toml: the year of ${text} is out of range for TOML")
+  }
+  text
+}
