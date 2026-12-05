@@ -1,11 +1,9 @@
 # TODO
 
-## Publish
+## Before 0.2.0
 
-- [ ] Create `github.com/ant-src/toml` and push `master`.
 - [ ] Run the toml-test conformance suite (`github.com/toml-lang/toml-test`) through a small decoder
       script, and fix what it finds.
-- [ ] Tag `v0.1.0` once CI passes. Until there is a tag, `ant add github.com/ant-src/toml` fails.
 
 ## When Ant changes land
 
